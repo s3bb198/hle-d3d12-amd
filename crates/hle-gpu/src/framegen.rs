@@ -12,8 +12,15 @@
 //! frame time, and so the input latency, stays (plus the frame the proxy
 //! holds back to generate between two).
 //!
-//! shortcut: an RGBA8 swap chain only; no HUD-less colour, so the UI is
-//! interpolated with the scene.
+//! The title's UI stays out of the interpolated frames when the title
+//! presents it on a display plane of its own (the smaller console model):
+//! that base plane is the picture without the UI, and it is given as the
+//! HUD-less colour (`HLE_FRAMEGEN_HUDLESS`, on unless `0`), from which the
+//! generator extracts the UI and composites it onto the generated frames.
+//! A single-plane title (the larger model) has no such picture, so there
+//! its UI is interpolated with the scene.
+//!
+//! shortcut: an RGBA8 swap chain only.
 //!
 //! AMD's machine-learning frame generation (4.x, newer cards only) is not
 //! used: on RX 7000 cards AMD offers its 3.x frame generation.
@@ -25,7 +32,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, ID3D12CommandQueue, ID3D12Device};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_BARRIER, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
@@ -58,6 +67,11 @@ const MOTION_DEPTH_FLAGS: u32 = 0b11110;
 /// The FidelityFX resource state of compute reads, and the host's.
 const FFX_COMPUTE_READ: u32 = 1 << 2;
 const HOST_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+/// The texture type in a FidelityFX resource description.
+const FFX_TEXTURE_2D: u32 = 2;
+/// The FidelityFX state of a texture read by compute and pixel work (0xc),
+/// which is what the HUD-less picture is read in.
+const FFX_PIXEL_COMPUTE_READ: u32 = 0x4 | 0x8;
 
 #[repr(C)]
 struct Header {
@@ -316,6 +330,21 @@ pub(crate) fn enabled() -> bool {
     API.get().is_some()
 }
 
+/// Whether the HUD-less picture is given to frame generation
+/// (`HLE_FRAMEGEN_HUDLESS`, on unless `0`). Only the smaller console model
+/// presents one (its UI on a display plane of its own).
+pub(crate) fn hudless_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("HLE_FRAMEGEN_HUDLESS") {
+            Ok(value) => value.trim() != "0",
+            Err(_) => true,
+        };
+        tracing::info!(on, "FidelityFX frame generation: HUD-less picture (HLE_FRAMEGEN_HUDLESS)");
+        on
+    })
+}
+
 /// What frame generation needs of an upscaled frame (see
 /// `external::FrameInputs`), with the host copies of its depth and motion
 /// vectors, which it holds.
@@ -439,6 +468,7 @@ pub(crate) struct Presentation {
     last_frame: u64,
     base_presents: u32,
     logged: bool,
+    hudless_logged: bool,
     /// The meter's stretch: since when, the title's frames in it, frames
     /// generated before it.
     meter: (std::time::Instant, u64, u64),
@@ -497,6 +527,7 @@ impl Presentation {
                 last_frame: 0,
                 base_presents: 0,
                 logged: false,
+                hudless_logged: false,
                 meter: (std::time::Instant::now(), 0, 0),
             },
         ))
@@ -535,7 +566,7 @@ impl Presentation {
             return;
         }
         if let Some(g) = &self.generator {
-            let code = g.context.configure(&mut self.config(chain, false, [0; 2]));
+            let code = g.context.configure(&mut self.config(chain, false, [0; 2], None));
             if code != OK {
                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
             }
@@ -544,8 +575,25 @@ impl Presentation {
         self.armed = false;
     }
 
-    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
+    fn config(
+        &self,
+        chain: &IDXGISwapChain3,
+        armed: bool,
+        display: [u32; 2],
+        hudless: Option<&ID3D12Resource>,
+    ) -> Configure {
         let generator = self.generator.as_deref().filter(|_| armed);
+        // The HUD-less picture: the generator extracts the UI from its
+        // difference with the presented frame and composites it onto the
+        // generated frames, so the UI is not interpolated.
+        let hudless = match hudless.filter(|_| armed) {
+            Some(texture) => Resource {
+                resource: texture.as_raw(),
+                description: [FFX_TEXTURE_2D, RGBA8_UNORM, display[0], display[1], 1, 1, 0, 0],
+                state: FFX_PIXEL_COMPUTE_READ,
+            },
+            None => Resource { resource: null_mut(), description: [0; 8], state: 0 },
+        };
         Configure {
             header: header(CONFIGURE),
             swapchain: chain.as_raw(),
@@ -555,7 +603,7 @@ impl Presentation {
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
             allow_async: false,
-            hudless: Resource { resource: null_mut(), description: [0; 8], state: 0 },
+            hudless,
             flags: 0,
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
@@ -567,6 +615,7 @@ impl Presentation {
     /// configured and given the last submitted upscale's depth and motion
     /// (recorded into `list`, which runs before the present). True if
     /// frames will be generated for this present.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
         chain: &IDXGISwapChain3,
@@ -574,6 +623,7 @@ impl Presentation {
         list: &HostList,
         display: [u32; 2],
         frame: u64,
+        hudless: Option<&ID3D12Resource>,
     ) -> bool {
         self.count_shown();
         let input = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d));
@@ -591,7 +641,7 @@ impl Presentation {
             self.renew(chain, device, key);
         }
         let Some(g) = &self.generator else { return false };
-        let code = g.context.configure(&mut self.config(chain, true, display));
+        let code = g.context.configure(&mut self.config(chain, true, display, hudless));
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
             self.disable(chain);
@@ -634,6 +684,12 @@ impl Presentation {
             return false;
         }
         self.last_frame = frame;
+        if hudless.is_some() && !self.hudless_logged {
+            self.hudless_logged = true;
+            tracing::info!(
+                "FidelityFX frame generation: the HUD-less picture (the base display plane) goes with the generated frames; the UI is kept out of interpolation"
+            );
+        }
         self.next_id += 1;
         self.continuous += u64::from(!reset);
         if self.next_id == 1 {

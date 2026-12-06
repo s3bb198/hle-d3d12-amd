@@ -9901,6 +9901,46 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// The host state frame generation reads the HUD-less picture in: pixel and
+/// compute read (`crate::framegen`'s `FFX_PIXEL_COMPUTE_READ`).
+const HUDLESS_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(0xc0);
+
+/// A display-sized texture for the HUD-less picture, in [`HUDLESS_READ`].
+fn hudless_texture(
+    device: &ID3D12Device,
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+) -> Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture nothing else uses yet.
+    let made = unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            HUDLESS_READ,
+            None,
+            &mut texture,
+        )
+    };
+    if let Err(e) = made {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, width, height, "no texture for the HUD-less picture; the UI stays in the generated frames");
+        return None;
+    }
+    Some((texture?, (width, height), format))
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -9921,6 +9961,10 @@ struct Presenter {
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
     framegen: Option<crate::framegen::Presentation>,
+    /// The HUD-less picture given to frame generation when the title
+    /// presents its UI on a second plane (the smaller console model): the
+    /// base plane, copied, with its size and format.
+    hudless: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10562,8 +10606,42 @@ impl Host {
             }
             // Frame generation reads the last submitted upscale's depth and
             // motion in this list, before the present inserts its frames.
+            // On the smaller console model the title presents the scene and
+            // its UI as two planes: the base plane is the picture without
+            // the UI, copied here so the generated frames keep the UI out.
+            let hudless = if composed
+                && p.framegen.is_some()
+                && crate::framegen::hudless_on()
+                && planes.is_some_and(|(.., base_fmt, _)| base_fmt == DXGI_FORMAT_R8G8B8A8_UNORM)
+            {
+                if p.hudless.as_ref().map_or(true, |(_, s, f)| *s != (width, height) || *f != format) {
+                    p.hudless = hudless_texture(&self.device, (width, height), format);
+                }
+                p.hudless.as_ref().map(|(hud, ..)| {
+                    copy.keep(hud);
+                    list.ResourceBarrier(&[
+                        transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(hud, HUDLESS_READ, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(hud, texture);
+                    list.ResourceBarrier(&[
+                        transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                        transition(hud, D3D12_RESOURCE_STATE_COPY_DEST, HUDLESS_READ),
+                    ]);
+                    hud.clone()
+                })
+            } else {
+                None
+            };
             let generated = match &mut p.framegen {
-                Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
+                Some(fg) => fg.prepare(
+                    &p.swap_chain,
+                    &self.device,
+                    copy,
+                    [width, height],
+                    frame,
+                    hudless.as_ref(),
+                ),
                 None => false,
             };
             copy.close();
@@ -10690,6 +10768,7 @@ impl Host {
                 panel: panel::Panel::new(),
                 hud: hud::Hud::new(),
                 framegen,
+                hudless: None,
             })
         }
     }
